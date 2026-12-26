@@ -39,3 +39,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+
+.github/instructions/kluster-code-verify.instructions.md
+.kluster

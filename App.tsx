@@ -5,6 +5,7 @@ import { ActivityIndicator, Alert, FlatList, Image, Pressable, ScrollView, Style
 import { Collage } from './Collage';
 import { errorMessage, ERRORS } from './errors';
 import NikonUsb, { type Photo } from './modules/nikon-usb';
+import { TemplateList } from './TemplateList';
 import { Button, colors, FocusBrackets, Header, Notice, Screen, styles as ui } from './ui';
 
 const STEPS = [
@@ -60,6 +61,7 @@ export default function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [saves, setSaves] = useState<Record<number, SaveState>>({});
   const [collageOpen, setCollageOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
 
   function reset(message: string | null) {
     setCamera(null);
@@ -140,6 +142,15 @@ export default function App() {
     );
   }
 
+  if (templatesOpen) {
+    return (
+      <>
+        <StatusBar style="light" />
+        <TemplateList onClose={() => setTemplatesOpen(false)} />
+      </>
+    );
+  }
+
   if (!camera) {
     return (
       <Screen>
@@ -168,6 +179,7 @@ export default function App() {
         )}
         <View style={ui.footer}>
           <Button label="Conectar" onPress={connect} busy={connecting} />
+          <Button label="Plantillas" onPress={() => setTemplatesOpen(true)} disabled={connecting || !NikonUsb} secondary />
         </View>
       </Screen>
     );

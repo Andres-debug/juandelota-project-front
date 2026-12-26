@@ -7,6 +7,8 @@ export const ERRORS: Record<string, string> = {
   ERR_READ: 'No se pudieron leer las fotos de la cámara.',
   ERR_SAVE: 'No se pudo guardar la foto en el teléfono.',
   ERR_DOWNLOAD: 'La descarga no se completó. Inténtalo de nuevo.',
+  ERR_GRAPHIC: 'No se pudo abrir el archivo. Usa un SVG, PNG o JPG.',
+  ERR_TEMPLATES: 'No se pudieron guardar las plantillas.',
   ERR_COLLAGE: 'No se pudo abrir una foto del collage. Puede que se haya borrado de la galería.',
 };
 

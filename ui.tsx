@@ -45,11 +45,12 @@ export function Header({ title, detail, action, onAction }: {
   );
 }
 
-export function Button({ label, onPress, busy = false, disabled = false }: {
+export function Button({ label, onPress, busy = false, disabled = false, secondary = false }: {
   label: string;
   onPress: () => void;
   busy?: boolean;
   disabled?: boolean;
+  secondary?: boolean;
 }) {
   return (
     <Pressable
@@ -58,13 +59,31 @@ export function Button({ label, onPress, busy = false, disabled = false }: {
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityState={{ disabled: disabled || busy, busy }}
-      style={({ pressed }) => [styles.button, disabled && styles.buttonDisabled, pressed && styles.pressed]}
+      style={({ pressed }) => [
+        styles.button,
+        (disabled || secondary) && styles.buttonQuiet,
+        pressed && styles.pressed,
+      ]}
     >
       {busy ? (
         <ActivityIndicator color={colors.onAccent} />
       ) : (
-        <Text style={[styles.buttonText, disabled && styles.buttonTextDisabled]}>{label}</Text>
+        <Text style={[styles.buttonText, secondary && styles.buttonTextSecondary, disabled && styles.buttonTextDisabled]}>{label}</Text>
       )}
+    </Pressable>
+  );
+}
+
+export function Chip({ label, onPress, selected = false }: { label: string; onPress: () => void; selected?: boolean }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ selected }}
+      style={({ pressed }) => [styles.chip, selected && styles.chipSelected, pressed && styles.pressed]}
+    >
+      <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{label}</Text>
     </Pressable>
   );
 }
@@ -123,9 +142,21 @@ export const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  buttonDisabled: { backgroundColor: colors.surfaceRaised },
+  buttonQuiet: { backgroundColor: colors.surfaceRaised },
   buttonText: { color: colors.onAccent, fontSize: 17, fontWeight: '700' },
+  buttonTextSecondary: { color: colors.text },
   buttonTextDisabled: { color: colors.muted },
+  chip: {
+    minHeight: 44,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+    backgroundColor: colors.surfaceRaised,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  chipSelected: { backgroundColor: colors.accent },
+  chipText: { color: colors.text, fontSize: 15, fontWeight: '600' },
+  chipTextSelected: { color: colors.onAccent },
   pressed: { opacity: 0.7 },
   notice: {
     flexDirection: 'row',

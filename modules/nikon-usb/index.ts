@@ -8,6 +8,14 @@ export type Photo = {
   date: number;
 };
 
+export type CollageSpec = {
+  width: number;
+  height: number;
+  background: string;
+  /** Drawn in order. Each rect is [x, y, width, height]; every value is a fraction of the collage. */
+  layers: { uri: string; rect: number[]; radius: number }[];
+};
+
 declare class NikonUsbModule extends NativeModule<{ onDisconnect: () => void }> {
   /** Resolves with the camera's name. */
   connect(): Promise<string>;
@@ -28,8 +36,14 @@ declare class NikonUsbModule extends NativeModule<{ onDisconnect: () => void }> 
   saveOriginal(uri: string): Promise<string>;
   /** Deletes everything downloadToCache has stored. */
   clearCollagePhotos(): Promise<boolean>;
-  /** Saves one JPEG to Pictures/Nikon. Each cell is [x, y, width, height] as fractions of the collage. */
-  exportCollage(uris: string[], cells: number[][]): Promise<string>;
+  /** Saves one JPEG to Pictures/Nikon. */
+  exportCollage(spec: CollageSpec): Promise<string>;
+  /** Converts an SVG or image into the PNGs a template uses. */
+  importGraphic(uri: string): Promise<{ uri: string; preview: string; aspect: number }>;
+  /** null when nothing has been saved yet. */
+  loadTemplates(): Promise<string | null>;
+  /** Replaces the saved templates and deletes every graphic not listed in usedGraphics. */
+  saveTemplates(json: string, usedGraphics: string[]): Promise<void>;
 }
 
 // null on iOS, on web and in Expo Go, where the native module does not exist.

@@ -7,10 +7,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
@@ -20,16 +25,22 @@ import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.util.AtomicFile
 import android.util.Base64
+import android.util.Size
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import com.caverock.androidsvg.SVG
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.kotlin.records.Field
+import expo.modules.kotlin.records.Record
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -40,8 +51,9 @@ import kotlin.math.roundToInt
 
 private const val ACTION_USB_PERMISSION = "expo.modules.nikonusb.USB_PERMISSION"
 private const val UNKNOWN_SIZE = 0xFFFFFFFFL
-private const val COLLAGE_WIDTH = 3600
-private const val COLLAGE_HEIGHT = 2700
+// Matches the longest side of an exported collage.
+private const val GRAPHIC_SIDE = 3600
+private const val GRAPHIC_PREVIEW_SIDE = 800
 private val MIME_TYPES = mapOf(
   "jpg" to "image/jpeg",
   "jpeg" to "image/jpeg",
@@ -52,6 +64,25 @@ private fun mimeTypeOf(name: String) = MIME_TYPES[name.substringAfterLast('.').l
 
 private fun failure(code: String, message: String, cause: Throwable? = null) =
   CodedException(code, message, cause)
+
+class Layer : Record {
+  @Field val uri: String = ""
+
+  /** [x, y, width, height] as fractions of the collage. */
+  @Field val rect: List<Double> = emptyList()
+
+  /** Fraction of the collage width. */
+  @Field val radius: Double = 0.0
+}
+
+class CollageSpec : Record {
+  @Field val width: Int = 0
+  @Field val height: Int = 0
+  @Field val background: String = "#FFFFFF"
+
+  /** Drawn in order. */
+  @Field val layers: List<Layer> = emptyList()
+}
 
 class NikonUsbModule : Module() {
   // One thread: PTP handles a single transaction at a time, and closing mid-transfer would crash natively.
@@ -141,9 +172,25 @@ class NikonUsbModule : Module() {
       collageDirectory.deleteRecursively()
     }.runOnQueue(cameraScope)
 
-    AsyncFunction("exportCollage") { uris: List<String>, cells: List<List<Double>> ->
-      exportCollage(uris, cells)
+    AsyncFunction("exportCollage") { spec: CollageSpec ->
+      exportCollage(spec)
     }.runOnQueue(cameraScope)
+
+    AsyncFunction("importGraphic") { uri: String ->
+      importGraphic(Uri.parse(uri))
+    }
+
+    AsyncFunction("loadTemplates") {
+      try {
+        templatesFile.readFully().decodeToString()
+      } catch (_: FileNotFoundException) {
+        null
+      }
+    }
+
+    AsyncFunction("saveTemplates") { json: String, usedGraphics: List<String> ->
+      saveTemplates(json, usedGraphics)
+    }
   }
 
   private fun requireCamera() = camera ?: throw failure("ERR_DISCONNECTED", "The camera is not connected")
@@ -275,35 +322,135 @@ class NikonUsbModule : Module() {
     }
   }
 
-  /** Each cell is [x, y, width, height] as fractions of the collage. */
-  private fun exportCollage(uris: List<String>, cells: List<List<Double>>): String {
-    val collage = Bitmap.createBitmap(COLLAGE_WIDTH, COLLAGE_HEIGHT, Bitmap.Config.ARGB_8888)
+  private fun exportCollage(spec: CollageSpec): String {
+    val collage = Bitmap.createBitmap(spec.width, spec.height, Bitmap.Config.ARGB_8888)
     try {
       val canvas = Canvas(collage)
-      val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-      uris.zip(cells).forEach { (uri, cell) ->
-        val (x, y, width, height) = cell
-        // Rounding the edges, not the sizes, leaves no gaps between neighbours.
-        val target = Rect(
-          (x * COLLAGE_WIDTH).roundToInt(),
-          (y * COLLAGE_HEIGHT).roundToInt(),
-          ((x + width) * COLLAGE_WIDTH).roundToInt(),
-          ((y + height) * COLLAGE_HEIGHT).roundToInt()
-        )
-        val photo = decodePhoto(uri, max(target.width(), target.height()))
-        canvas.drawBitmap(photo, centerCrop(photo, target), target, paint)
-        photo.recycle()
-      }
+      canvas.drawColor(Color.parseColor(spec.background))
+      spec.layers.forEach { drawLayer(canvas, it, spec) }
       return saveImage("Collage_${System.currentTimeMillis()}.jpg") {
         // Not closed here: the descriptor belongs to saveImage.
         val out = FileOutputStream(it.fileDescriptor)
-        if (!collage.compress(Bitmap.CompressFormat.JPEG, 95, out)) throw failure("ERR_SAVE", "Could not write the collage")
+        if (!collage.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
+          throw failure("ERR_SAVE", "Could not write the collage")
+        }
       }
     } finally {
       collage.recycle()
     }
   }
 
+  private fun drawLayer(canvas: Canvas, layer: Layer, spec: CollageSpec) {
+    val (x, y, width, height) = layer.rect
+    // Rounding the edges, not the sizes, leaves no gaps between neighbours.
+    val target = Rect(
+      (x * spec.width).roundToInt(),
+      (y * spec.height).roundToInt(),
+      ((x + width) * spec.width).roundToInt(),
+      ((y + height) * spec.height).roundToInt()
+    )
+    val image = decodePhoto(layer.uri, max(target.width(), target.height()))
+    // A shader, because clipping to a rounded path leaves jagged corners.
+    val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+    paint.shader = BitmapShader(image, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+      val matrix = Matrix()
+      matrix.setRectToRect(RectF(centerCrop(image, target)), RectF(target), Matrix.ScaleToFit.FILL)
+      setLocalMatrix(matrix)
+    }
+    val radius = (layer.radius * spec.width).toFloat()
+    canvas.drawRoundRect(RectF(target), radius, radius, paint)
+    image.recycle()
+  }
+
+  private val graphicsDirectory: File
+    get() = File(context.filesDir, "graphics")
+
+  private val templatesFile: AtomicFile
+    get() = AtomicFile(File(context.filesDir, "templates.json"))
+
+  private fun saveTemplates(json: String, usedGraphics: List<String>) {
+    val file = templatesFile
+    val out = file.startWrite()
+    try {
+      out.write(json.toByteArray())
+      file.finishWrite(out)
+    } catch (e: Exception) {
+      file.failWrite(out)
+      throw failure("ERR_TEMPLATES", "Could not save the templates", e)
+    }
+    // Only after the write succeeded, so a saved template never loses its files.
+    val used = usedGraphics.map { Uri.parse(it).path }.toSet()
+    graphicsDirectory.listFiles()?.filter { it.path !in used }?.forEach { it.delete() }
+  }
+
+  /** Turns an SVG or an image into PNGs, so the screen and the export draw exactly the same. */
+  private fun importGraphic(uri: Uri): Map<String, Any> {
+    val image = try {
+      if (isXml(uri)) renderSvg(uri) else decodeGraphic(uri)
+    } catch (e: Exception) {
+      throw failure("ERR_GRAPHIC", "Could not read the graphic", e)
+    }
+    val scale = min(1.0, GRAPHIC_PREVIEW_SIDE.toDouble() / max(image.width, image.height))
+    val preview = Bitmap.createScaledBitmap(
+      image,
+      max(1, (image.width * scale).roundToInt()),
+      max(1, (image.height * scale).roundToInt()),
+      true
+    )
+    val name = System.nanoTime().toString()
+    return mapOf(
+      "uri" to writeGraphic(image, "$name.png"),
+      "preview" to writeGraphic(preview, "$name-preview.png"),
+      "aspect" to image.width.toDouble() / image.height
+    )
+  }
+
+  private fun openGraphic(uri: Uri) =
+    context.contentResolver.openInputStream(uri) ?: throw failure("ERR_GRAPHIC", "Could not open the graphic")
+
+  private fun isXml(uri: Uri): Boolean = openGraphic(uri).use { input ->
+    val head = ByteArray(64)
+    val length = max(0, input.read(head))
+    String(head, 0, length).trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("<")
+  }
+
+  private fun renderSvg(uri: Uri): Bitmap {
+    val svg = openGraphic(uri).use { SVG.getFromInputStream(it) }
+    if (svg.documentViewBox == null) svg.setDocumentViewBox(0f, 0f, svg.documentWidth, svg.documentHeight)
+    val box = svg.documentViewBox
+    require(box.width() > 0 && box.height() > 0) { "The SVG has no size" }
+    val size = scaledSize(box.width().toDouble(), box.height().toDouble())
+    svg.setDocumentWidth(size.width.toFloat())
+    svg.setDocumentHeight(size.height.toFloat())
+    val image = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
+    svg.renderToCanvas(Canvas(image))
+    return image
+  }
+
+  private fun decodeGraphic(uri: Uri): Bitmap =
+    ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
+      decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+      if (max(info.size.width, info.size.height) > GRAPHIC_SIDE) {
+        val size = scaledSize(info.size.width.toDouble(), info.size.height.toDouble())
+        decoder.setTargetSize(size.width, size.height)
+      }
+    }
+
+  private fun scaledSize(width: Double, height: Double): Size {
+    val scale = GRAPHIC_SIDE / max(width, height)
+    return Size(max(1, (width * scale).roundToInt()), max(1, (height * scale).roundToInt()))
+  }
+
+  private fun writeGraphic(image: Bitmap, name: String): String {
+    graphicsDirectory.mkdirs()
+    val file = File(graphicsDirectory, name)
+    val written = FileOutputStream(file).use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    if (!written) {
+      file.delete()
+      throw failure("ERR_SAVE", "Could not save the graphic")
+    }
+    return Uri.fromFile(file).toString()
+  }
   // ImageDecoder applies the EXIF orientation.
   private fun decodePhoto(uri: String, minSide: Int): Bitmap =
     try {

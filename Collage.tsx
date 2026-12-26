@@ -4,34 +4,29 @@ import {
   Alert,
   BackHandler,
   Image,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
   Switch,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 
-import { type Cell, inShootingOrder, isJpeg, type Layout, LAYOUTS, placePhoto, type Slots } from './layouts';
 import { errorMessage } from './errors';
 import NikonUsb, { type Photo } from './modules/nikon-usb';
+import { exportSpec, inShootingOrder, isJpeg, placePhoto, type Slots, type Template } from './templates';
+import { TemplateList } from './TemplateList';
+import { fitWidth, TemplateView } from './TemplateView';
 import { Button, colors, FocusBrackets, Header, Notice, Screen, styles as ui } from './ui';
 
 const POLL_MS = 1500;
 
-function cellStyle([x, y, width, height]: Cell) {
-  return {
-    left: `${x * 100}%`,
-    top: `${y * 100}%`,
-    width: `${width * 100}%`,
-    height: `${height * 100}%`,
-  } as const;
-}
-
 type Props = { connected: boolean; connecting: boolean; onConnect: () => void; onClose: () => void };
 
 export function Collage({ connected, connecting, onConnect, onClose }: Props) {
-  const [layout, setLayout] = useState<Layout | null>(null);
+  const [template, setTemplate] = useState<Template | null>(null);
   const [slots, setSlots] = useState<Slots>([]);
   const [ready, setReady] = useState(false);
   const [receiving, setReceiving] = useState(false);
@@ -41,6 +36,8 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
   const [keepOriginals, setKeepOriginals] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [exported, setExported] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const window = useWindowDimensions();
 
   // The polling loop outlives renders, so it reads the current values from refs.
   const slotsRef = useRef<Slots>([]);
@@ -58,20 +55,21 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
     setDownloadError(null);
   }
 
-  function start(next: Layout | null) {
+  function start(next: Template | null) {
     queue.current = [];
     savedOriginals.current.clear();
     resumeDownloads();
     setOnlyRaw(false);
     setExported(false);
+    setPreviewing(false);
     updateSlots(next ? next.cells.map(() => null) : []);
-    setLayout(next);
+    setTemplate(next);
     // Leftovers only take up cache space, so a failure here must not block the collage.
     if (next) NikonUsb?.clearCollagePhotos().catch(() => {});
   }
 
   useEffect(() => {
-    if (!connected || !layout || !NikonUsb) return;
+    if (!connected || !template || !NikonUsb) return;
     const camera = NikonUsb;
     let active = true;
     // Taken again on every connection: photos shot while unplugged are not added.
@@ -145,10 +143,14 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
       setReady(false);
       setReadError(null);
     };
-  }, [connected, layout]);
+  }, [connected, template]);
 
   const filled = slots.filter(Boolean).length;
-  const full = layout !== null && filled === slots.length;
+  const full = template !== null && filled === slots.length;
+
+  useEffect(() => {
+    if (full) setPreviewing(true);
+  }, [full]);
 
   function leave(action: () => void) {
     if (filled === 0 || exported) {
@@ -163,11 +165,12 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
 
   function goBack() {
     if (exporting) return;
-    if (layout) leave(() => start(null));
-    else onClose();
+    leave(() => start(null));
   }
 
   useEffect(() => {
+    // The template screens handle their own back button.
+    if (!template) return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       goBack();
       return true;
@@ -189,7 +192,7 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
   }
 
   async function exportCollage() {
-    if (!NikonUsb || !layout) return;
+    if (!NikonUsb || !template) return;
     const uris = slots.filter((slot) => slot !== null);
     setExporting(true);
     try {
@@ -200,7 +203,7 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
           savedOriginals.current.add(uri);
         }
       }
-      await NikonUsb.exportCollage(uris, layout.cells);
+      await NikonUsb.exportCollage(exportSpec(template, uris));
       setExported(true);
     } catch (error) {
       Alert.alert('No se pudo exportar', errorMessage(error));
@@ -209,80 +212,60 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
     }
   }
 
-  if (!layout) {
-    return (
-      <Screen>
-        <Header title="Elige un diseño" action="Cancelar" onAction={goBack} />
-        <ScrollView contentContainerStyle={styles.layouts}>
-          {LAYOUTS.map((option) => (
-            <Pressable
-              key={option.name}
-              onPress={() => start(option)}
-              accessibilityRole="button"
-              accessibilityLabel={`Collage de ${option.name}`}
-              style={({ pressed }) => [styles.layout, pressed && ui.pressed]}
-            >
-              <View style={styles.layoutPreview}>
-                {option.cells.map((cell, i) => (
-                  <View key={i} style={[styles.cell, cellStyle(cell)]}>
-                    <View style={styles.layoutCell} />
-                  </View>
-                ))}
-              </View>
-              <Text style={styles.layoutName}>{option.name}</Text>
-            </Pressable>
-          ))}
-        </ScrollView>
-      </Screen>
-    );
-  }
+  if (!template) return <TemplateList onPick={start} onClose={onClose} />;
 
   const next = slots.indexOf(null);
-  const hint = exported
-    ? 'Guardado en la galería, carpeta Nikon.'
-    : full
-      ? 'Toca una foto si quieres repetirla.'
-      : !connected
-        ? 'Tus fotos siguen aquí.'
-        : receiving
-          ? 'Recibiendo la foto…'
-          : ready
-            ? 'Dispara con la cámara. La foto aparecerá aquí.'
-            : 'Preparando la cámara…';
-  const heading = exported ? 'Collage guardado' : full ? 'Collage completo' : `Foto ${next + 1} de ${slots.length}`;
+  const hint = full
+    ? 'Toca una foto si quieres repetirla.'
+    : !connected
+      ? 'Tus fotos siguen aquí.'
+      : receiving
+        ? 'Recibiendo la foto…'
+        : ready
+          ? 'Dispara con la cámara. La foto aparecerá aquí.'
+          : 'Preparando la cámara…';
+  const photo = (uri: string) => (
+    <Image source={{ uri }} style={StyleSheet.absoluteFill} resizeMode="cover" resizeMethod="resize" />
+  );
 
   return (
     <Screen>
-      <Header title="Collage" action={exported ? 'Cerrar' : 'Cancelar'} onAction={exported ? onClose : goBack} />
+      <Header title={template.name} action="Cancelar" onAction={goBack} />
       <ScrollView contentContainerStyle={styles.content}>
         <View style={styles.collage}>
-          {slots.map((uri, i) => (
-            <Pressable
-              key={i}
-              disabled={!uri || exporting}
-              onPress={() => retake(i)}
-              accessibilityRole="button"
-              accessibilityLabel={uri ? `Foto ${i + 1}. Toca para repetirla` : `Espacio ${i + 1}, vacío`}
-              style={[styles.cell, cellStyle(layout.cells[i])]}
-            >
-              {uri ? (
-                <Image source={{ uri }} style={StyleSheet.absoluteFill} resizeMode="cover" resizeMethod="resize" />
-              ) : (
-                <View style={styles.emptySlot}>
-                  {i === next && <FocusBrackets />}
-                  {i === next && receiving ? (
-                    <ActivityIndicator size="large" color={colors.accent} />
+          <TemplateView
+            template={template}
+            width={fitWidth(template.aspect, window.width, window.height * 0.5)}
+            renderPhoto={(i) => {
+              const uri = slots[i];
+              return (
+                <Pressable
+                  disabled={!uri || exporting}
+                  onPress={() => retake(i)}
+                  accessibilityRole="button"
+                  accessibilityLabel={uri ? `Foto ${i + 1}. Toca para repetirla` : `Espacio ${i + 1}, vacío`}
+                  style={styles.slot}
+                >
+                  {uri ? (
+                    photo(uri)
                   ) : (
-                    <Text style={[styles.slotNumber, i === next && styles.slotNumberNext]}>{i + 1}</Text>
+                    <View style={styles.emptySlot}>
+                      {i === next && <FocusBrackets />}
+                      {i === next && receiving ? (
+                        <ActivityIndicator size="large" color={colors.accent} />
+                      ) : (
+                        <Text style={[styles.slotNumber, i === next && styles.slotNumberNext]}>{i + 1}</Text>
+                      )}
+                    </View>
                   )}
-                </View>
-              )}
-            </Pressable>
-          ))}
+                </Pressable>
+              );
+            }}
+          />
         </View>
 
         <View style={styles.progress} accessibilityLiveRegion="polite">
-          <Text style={[styles.heading, exported && styles.headingDone]}>{heading}</Text>
+          <Text style={styles.heading}>{full ? 'Collage completo' : `Foto ${next + 1} de ${slots.length}`}</Text>
           <Text style={ui.muted}>{hint}</Text>
         </View>
 
@@ -303,47 +286,70 @@ export function Collage({ connected, connecting, onConnect, onClose }: Props) {
       </ScrollView>
 
       <View style={ui.footer}>
-        <View style={styles.option}>
-          <View style={styles.optionText}>
-            <Text style={styles.optionLabel}>Guardar también las originales</Text>
-            <Text style={ui.muted}>El collage se guarda siempre.</Text>
-          </View>
-          <Switch
-            value={keepOriginals}
-            onValueChange={(value) => {
-              setKeepOriginals(value);
-              // Turning it on after exporting must offer the export again.
-              if (value) setExported(false);
-            }}
-            disabled={exporting}
-            accessibilityLabel="Guardar también las fotos originales"
-            trackColor={{ false: colors.surfaceRaised, true: colors.accent }}
-            thumbColor={colors.text}
-          />
-        </View>
-        {exported ? (
-          <Button label="Nuevo collage" onPress={() => start(null)} />
-        ) : (
-          <Button label="Exportar collage" onPress={exportCollage} disabled={!full} busy={exporting} />
-        )}
+        <Button label="Ver vista previa" onPress={() => setPreviewing(true)} disabled={!full} />
       </View>
+
+      <Modal
+        visible={previewing}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (exporting) return;
+          if (exported) start(null);
+          else setPreviewing(false);
+        }}
+      >
+        <View style={styles.backdrop}>
+          <ScrollView contentContainerStyle={styles.dialog}>
+            <Text style={[styles.heading, exported && styles.headingDone]} accessibilityRole="header">
+              {exported ? 'Collage guardado' : 'Vista previa'}
+            </Text>
+            <View style={styles.preview}>
+              <TemplateView
+                template={template}
+                width={fitWidth(template.aspect, window.width - 72, window.height * 0.46)}
+                renderPhoto={(i) => slots[i] && photo(slots[i])}
+              />
+            </View>
+            {exported ? (
+              <>
+                <Text style={ui.muted}>Está en la galería, carpeta Nikon.</Text>
+                <Button label="Otro con esta plantilla" onPress={() => start(template)} />
+                <Button label="Cambiar plantilla" onPress={() => start(null)} secondary />
+              </>
+            ) : (
+              <>
+                <View style={styles.option}>
+                  <Text style={styles.optionLabel}>Guardar también las originales</Text>
+                  <Switch
+                    value={keepOriginals}
+                    onValueChange={setKeepOriginals}
+                    disabled={exporting}
+                    accessibilityLabel="Guardar también las fotos originales"
+                    trackColor={{ false: colors.surfaceRaised, true: colors.accent }}
+                    thumbColor={colors.text}
+                  />
+                </View>
+                <Button label="Guardar" onPress={exportCollage} busy={exporting} />
+                <Button label="Cambiar" onPress={() => setPreviewing(false)} disabled={exporting} secondary />
+              </>
+            )}
+          </ScrollView>
+        </View>
+      </Modal>
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  layouts: { flexDirection: 'row', flexWrap: 'wrap', padding: 12, paddingBottom: 60 },
-  layout: { width: '50%', padding: 8, gap: 10 },
-  layoutPreview: { aspectRatio: 4 / 3, backgroundColor: colors.surface, borderRadius: 10, overflow: 'hidden' },
-  layoutCell: { flex: 1, margin: 2, backgroundColor: colors.surfaceRaised },
-  layoutName: { color: colors.text, fontSize: 16, fontWeight: '600', paddingBottom: 8 },
   content: { paddingBottom: 24, gap: 20 },
-  collage: { aspectRatio: 4 / 3, backgroundColor: colors.surface },
-  cell: { position: 'absolute' },
+  collage: { alignItems: 'center' },
+  slot: { flex: 1 },
   emptySlot: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
+    backgroundColor: colors.surface,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
@@ -352,7 +358,17 @@ const styles = StyleSheet.create({
   progress: { paddingHorizontal: 20, gap: 4 },
   heading: { color: colors.text, fontSize: 24, fontWeight: '700' },
   headingDone: { color: colors.success },
+  backdrop: { flex: 1, justifyContent: 'center', backgroundColor: 'rgba(0, 0, 0, 0.8)' },
+  dialog: {
+    flexGrow: 0,
+    marginHorizontal: 16,
+    marginVertical: 48,
+    padding: 20,
+    gap: 16,
+    borderRadius: 14,
+    backgroundColor: colors.surface,
+  },
+  preview: { alignItems: 'center' },
   option: { flexDirection: 'row', alignItems: 'center', gap: 16 },
-  optionText: { flex: 1 },
-  optionLabel: { color: colors.text, fontSize: 16, fontWeight: '600' },
+  optionLabel: { flex: 1, color: colors.text, fontSize: 16, fontWeight: '600' },
 });
